@@ -420,11 +420,11 @@ export function AutoRegisterPage() {
         <div className="flex gap-2 items-center flex-wrap">
           <input
             type="text"
-            placeholder="代理地址 (如 http://127.0.0.1:7890)"
+            placeholder="代理列表 (逗号分隔轮换，如 http://127.0.0.1:18101,http://127.0.0.1:18102)"
             value={proxyUrl}
             onChange={(e) => setProxy(true, e.target.value)}
             disabled={isRunning}
-            className="px-3 py-1.5 border rounded-lg bg-background text-sm w-56"
+            className="px-3 py-1.5 border rounded-lg bg-background text-sm w-80"
           />
           <div className="flex items-center gap-1">
             <span className="text-sm text-muted-foreground">并发:</span>

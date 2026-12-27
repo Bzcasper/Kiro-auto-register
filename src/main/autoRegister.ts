@@ -33,6 +33,56 @@ const AWS_SENDERS = [
   'aws'  // 模糊匹配
 ]
 
+// DuckMail 临时邮箱域名（与 DuckMail API GET /domains 返回一致）
+const DUCKMAIL_DOMAINS = [
+  'duckmail.sbs',
+  'niceground.shop',
+  'stoneground.shop',
+  'lakeground.shop',
+  'canvaspace.shop',
+  'vercelspace.shop',
+  'seedancespace.shop',
+  'happyhorsespace.shop',
+  'bananaspace.shop',
+  'sunstarmoon.shop',
+  'moonstarsun.shop',
+  'sunmoonlight.shop',
+  'makesomestone.shop',
+  'mikesomelike.shop',
+  'somestoneair.shop',
+  'hubaiclass.org',
+  'markaihub.shop',
+  'markstonehub.org',
+  'glasswhitehub.com'
+]
+
+// DuckMail API 地址（可通过环境变量覆盖；使用 /api/mail 代理时自动走代理模式）
+const DUCKMAIL_API_BASE = process.env.DUCKMAIL_API_BASE || 'https://genuine-narwhal-1e546c.netlify.app/api/mail?endpoint='
+
+// DuckMail 代理模式下后端实际 API 地址
+const DUCKMAIL_PROVIDER_BASE = process.env.DUCKMAIL_PROVIDER_BASE || 'https://api.duckmail.sbs'
+
+// Mail.tm API 地址（可通过环境变量覆盖）
+const MAILTM_API_BASE = process.env.MAILTM_API_BASE || 'https://api.mail.tm'
+
+// 代理轮换：proxyUrl 支持逗号分隔的代理列表，每次注册轮询使用一个
+let proxyRotateIndex = 0
+function pickProxy(proxyUrl?: string): string | undefined {
+  if (!proxyUrl) return undefined
+  const list = proxyUrl.split(',').map(s => s.trim()).filter(Boolean)
+  if (list.length === 0) return undefined
+  if (list.length === 1) return list[0]
+  const chosen = list[proxyRotateIndex % list.length]
+  proxyRotateIndex++
+  return chosen
+}
+
+// 判断是否为 DuckMail 邮箱
+function isDuckMailEmail(email: string): boolean {
+  const domain = email.split('@')[1]?.toLowerCase() || ''
+  return DUCKMAIL_DOMAINS.some(d => domain === d || domain.endsWith('.' + d))
+}
+
 // 随机姓名生成
 const FIRST_NAMES = ['James', 'Robert', 'John', 'Michael', 'David', 'William', 'Richard', 'Maria', 'Elizabeth', 'Jennifer', 'Linda', 'Barbara', 'Susan', 'Jessica']
 const LAST_NAMES = ['Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Garcia', 'Miller', 'Davis', 'Rodriguez', 'Martinez', 'Wilson', 'Anderson', 'Thomas', 'Taylor']
@@ -251,6 +301,205 @@ export async function getOutlookVerificationCode(
   
   log('获取验证码超时')
   return null
+}
+
+
+/**
+ * 从临时邮箱服务获取验证码（DuckMail / Mail.tm 通用实现）
+ * 两种服务使用相同的 API 协议：POST /token 换取 bearer token，轮询 GET /messages 获取 AWS 邮件
+ */
+async function dmFetch(apiBase: string, path: string, init?: RequestInit): Promise<Response> {
+  if (apiBase.includes('/api/mail?')) {
+    const url = new URL(apiBase)
+    url.searchParams.set('endpoint', path)
+    return fetch(url.toString(), {
+      ...init,
+      headers: {
+        'x-api-provider-base-url': DUCKMAIL_PROVIDER_BASE,
+        ...(init?.headers || {})
+      }
+    })
+  }
+  return fetch(`${apiBase}${path}`, init)
+}
+
+async function getTempMailVerificationCode(
+  apiBase: string,
+  serviceName: string,
+  email: string,
+  emailPassword: string,
+  log: LogCallback,
+  timeout: number = 120
+): Promise<string | null> {
+  log(`========== 开始从 ${serviceName} 获取验证码 ==========`)
+  log(`邮箱: ${email}`)
+  log(`API: ${apiBase}`)
+
+  const startTime = Date.now()
+  const checkInterval = 5000 // 5秒检查一次
+  const checkedIds = new Set<string>()
+
+  // 获取 bearer token
+  let bearerToken: string | null = null
+  try {
+    log(`获取 ${serviceName} token...`)
+    const tokenResponse = await dmFetch(apiBase, '/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address: email, password: emailPassword })
+    })
+    if (tokenResponse.ok) {
+      const tokenResult = await tokenResponse.json() as { token?: string }
+      bearerToken = tokenResult.token || null
+      if (bearerToken) {
+        log(`✓ 成功获取 ${serviceName} token`)
+      } else {
+        log(`✗ ${serviceName} token 响应缺少 token 字段`)
+      }
+    } else {
+      const body = await tokenResponse.text().catch(() => '')
+      log(`✗ DuckMail token 获取失败: ${tokenResponse.status} ${body.substring(0, 200)}`)
+    }
+  } catch (error) {
+    log(`✗ ${serviceName} token 获取出错: ${error}`)
+  }
+
+  if (!bearerToken) {
+    log(`无法获取 ${serviceName} token（API 可能暂不可用）`)
+    return null
+  }
+
+  while (Date.now() - startTime < timeout * 1000) {
+    try {
+      // 获取邮件列表
+      log('获取邮件列表...')
+      const mailResponse = await dmFetch(apiBase, '/messages?page=1', {
+        headers: { 'Authorization': `Bearer ${bearerToken}` }
+      })
+
+      if (!mailResponse.ok) {
+        log(`获取邮件失败: ${mailResponse.status}`)
+        await new Promise(r => setTimeout(r, checkInterval))
+        continue
+      }
+
+      const mailData = await mailResponse.json() as {
+        'hydra:member'?: Array<{
+          id: string
+          subject: string
+          from: { name?: string; address?: string }
+          createdAt: string
+        }>
+      }
+
+      const messages = mailData['hydra:member'] || []
+      log(`获取到 ${messages.length} 封邮件`)
+
+      // 搜索最新的 AWS 邮件
+      for (const mail of messages) {
+        const fromEmail = mail.from?.address?.toLowerCase() || ''
+        const isAwsSender = AWS_SENDERS.some(s => fromEmail.includes(s.toLowerCase()))
+
+        if (isAwsSender && !checkedIds.has(mail.id)) {
+          checkedIds.add(mail.id)
+
+          log(`\n=== 检查 AWS 邮件 ===`)
+          log(`  发件人: ${fromEmail}`)
+          log(`  主题: ${mail.subject?.substring(0, 50)}`)
+
+          // 获取邮件详情（包含正文）
+          const detailResponse = await dmFetch(apiBase, `/messages/${mail.id}`, {
+            headers: { 'Authorization': `Bearer ${bearerToken}` }
+          })
+          if (!detailResponse.ok) continue
+
+          const detail = await detailResponse.json() as {
+            text?: string
+            html?: string[]
+            body?: { content?: string }
+          }
+
+          let code: string | null = null
+          const plainText = detail.text || ''
+          const htmlContent = (detail.html || []).join('\n') || detail.body?.content || ''
+          if (plainText) {
+            code = extractCode(plainText)
+          }
+          if (!code) {
+            code = extractCode(htmlToText(htmlContent))
+          }
+          if (!code) {
+            code = extractCode(htmlContent)
+          }
+
+          if (code) {
+            log(`\n========== 找到验证码: ${code} ==========`)
+            return code
+          }
+        }
+      }
+
+      log(`未找到验证码，${checkInterval / 1000}秒后重试...`)
+      await new Promise(r => setTimeout(r, checkInterval))
+
+    } catch (error) {
+      log(`获取验证码出错: ${error}`)
+      await new Promise(r => setTimeout(r, checkInterval))
+    }
+  }
+
+  log('获取验证码超时')
+  return null
+}
+
+/**
+ * 从 DuckMail 获取验证码
+ */
+export async function getDuckMailVerificationCode(
+  email: string,
+  emailPassword: string,
+  log: LogCallback,
+  timeout: number = 120
+): Promise<string | null> {
+  return getTempMailVerificationCode(DUCKMAIL_API_BASE, 'DuckMail', email, emailPassword, log, timeout)
+}
+
+/**
+ * 从 Mail.tm 获取验证码
+ */
+export async function getMailTmVerificationCode(
+  email: string,
+  emailPassword: string,
+  log: LogCallback,
+  timeout: number = 120
+): Promise<string | null> {
+  return getTempMailVerificationCode(MAILTM_API_BASE, 'Mail.tm', email, emailPassword, log, timeout)
+}
+
+/**
+ * 获取验证码：优先 DuckMail（若邮箱是 DuckMail 域名），否则使用 Mail.tm；
+ * 任一失败时自动回退到另一个服务
+ */
+export async function getTempMailCodeWithFallback(
+  email: string,
+  emailPassword: string,
+  log: LogCallback,
+  timeout: number = 120
+): Promise<string | null> {
+  if (isDuckMailEmail(email)) {
+    let code = await getDuckMailVerificationCode(email, emailPassword, log, timeout)
+    if (!code) {
+      log('DuckMail 未获取到验证码，回退到 Mail.tm...')
+      code = await getMailTmVerificationCode(email, emailPassword, log, 60)
+    }
+    return code
+  }
+  let code = await getMailTmVerificationCode(email, emailPassword, log, timeout)
+  if (!code) {
+    log('Mail.tm 未获取到验证码，回退到 DuckMail...')
+    code = await getDuckMailVerificationCode(email, emailPassword, log, 60)
+  }
+  return code
 }
 
 
@@ -683,8 +932,9 @@ export async function autoRegisterAWS(
   log(`邮箱: ${email}`)
   log(`姓名: ${randomName}`)
   log(`密码: ${password}`)
-  if (proxyUrl) {
-    log(`代理: ${proxyUrl}`)
+  const effectiveProxy = pickProxy(proxyUrl)
+  if (effectiveProxy) {
+    log(`代理: ${effectiveProxy}`)
   }
   
   try {
@@ -692,7 +942,7 @@ export async function autoRegisterAWS(
     log('\n步骤1: 启动浏览器，进入注册页面...')
     browser = await chromium.launch({
       headless: false,
-      proxy: proxyUrl ? { server: proxyUrl } : undefined,
+      proxy: effectiveProxy ? { server: effectiveProxy } : undefined,
       args: ['--disable-blink-features=AutomationControlled']
     })
     
@@ -703,7 +953,7 @@ export async function autoRegisterAWS(
     
     const page = await context.newPage()
     
-    const registerUrl = 'https://view.awsapps.com/start/#/device?user_code=PQCF-FCCN'
+    const registerUrl = process.env.KIRO_REG_URL || 'https://view.awsapps.com/start/#/device?user_code=PQCF-FCCN'
     await page.goto(registerUrl, { waitUntil: 'networkidle', timeout: 60000 })
     log('✓ 页面加载完成')
     await page.waitForTimeout(2000)
@@ -837,8 +1087,11 @@ export async function autoRegisterAWS(
       let loginVerificationCode: string | null = null
       if (refreshToken && clientId) {
         loginVerificationCode = await getOutlookVerificationCode(refreshToken, clientId, log, 120)
+      } else if (emailPassword) {
+        log('未提供 refresh_token / client_id，尝试从临时邮箱获取验证码...')
+        loginVerificationCode = await getTempMailCodeWithFallback(email, emailPassword, log, 120)
       } else {
-        log('缺少 refresh_token 或 client_id，无法自动获取验证码')
+        log('缺少 refresh_token / client_id / 邮箱密码，无法自动获取验证码')
       }
       
       if (!loginVerificationCode) {
@@ -899,8 +1152,11 @@ export async function autoRegisterAWS(
       let verificationCode: string | null = null
       if (refreshToken && clientId) {
         verificationCode = await getOutlookVerificationCode(refreshToken, clientId, log, 120)
+      } else if (emailPassword) {
+        log('未提供 refresh_token / client_id，尝试从临时邮箱获取验证码...')
+        verificationCode = await getTempMailCodeWithFallback(email, emailPassword, log, 120)
       } else {
-        log('缺少 refresh_token 或 client_id，无法自动获取验证码')
+        log('缺少 refresh_token / client_id / 邮箱密码，无法自动获取验证码')
       }
       
       if (!verificationCode) {
